@@ -9,7 +9,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "~4.3.5",
-    "astro": "~7.4.13",
+    "astro": "~7.5.5",
     "tailwindcss": "~4.3.5"
   },
   "engines": {
