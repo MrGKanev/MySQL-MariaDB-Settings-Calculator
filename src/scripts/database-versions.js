@@ -1,13 +1,15 @@
 // Supported configuration targets. Keep legacy targets for existing servers and shared URLs.
-export const MYSQL_VERSIONS = ['8.0', '8.4'];
+export const MYSQL_VERSIONS = ['8.0', '8.4', '9.7'];
+const MYSQL_LTS_VERSIONS = ['8.4', '9.7'];
+const MYSQL_EOL_VERSIONS = ['8.0'];
 export const MARIADB_VERSIONS = ['10.6', '10.11', '11.4', '11.8', '12.3'];
 export const POSTGRESQL_VERSIONS = ['14', '15', '16', '17', '18'];
 export const DEFAULT_POSTGRESQL_VERSION = '18';
-export const MYSQL_DEFAULT_SOFTWARE = 'mysql-8.0';
+export const MYSQL_DEFAULT_SOFTWARE = 'mysql-8.4';
 export const POSTGRESQL_DEFAULT_SOFTWARE = `postgresql-${DEFAULT_POSTGRESQL_VERSION}`;
 
 export const DATABASE_OPTIONS = [
-  ...MYSQL_VERSIONS.map(version => ({ value: `mysql-${version}`, label: `MySQL ${version}${version === '8.4' ? ' LTS' : ''}`, engine: 'mysql' })),
+  ...MYSQL_VERSIONS.map(version => ({ value: `mysql-${version}`, label: `MySQL ${version}${MYSQL_LTS_VERSIONS.includes(version) ? ' LTS' : ''}${MYSQL_EOL_VERSIONS.includes(version) ? ' (End of life)' : ''}`, engine: 'mysql' })),
   ...MARIADB_VERSIONS.map(version => ({ value: `mariadb-${version}`, label: `MariaDB ${version}${version === '10.6' ? ' (Community support ended)' : ' LTS'}`, engine: 'mariadb' })),
   ...POSTGRESQL_VERSIONS.map(version => ({ value: `postgresql-${version}`, label: `PostgreSQL ${version}`, engine: 'postgresql' }))
 ];
@@ -34,8 +36,16 @@ export function getMySQLSettingName(setting, inputs) {
   if (isMariaDB && (major >= 11 || inputs.dbVersion === '10.11') && setting === 'innodb_change_buffering') return null;
   if (isMariaDB && major >= 11 && setting === 'innodb_flush_method') return null;
   if (!isMariaDB && setting === 'query_cache_size') return null;
-  if (!isMariaDB && inputs.dbVersion === '8.4' && setting === 'innodb_log_file_size') return 'innodb_redo_log_capacity';
+  if (!isMariaDB && isMySQL84OrNewer(inputs.dbVersion) && setting === 'innodb_log_file_size') return 'innodb_redo_log_capacity';
   return setting;
+}
+
+/**
+ * MySQL 8.4 LTS and later (9.x) share the 8.4 option names and defaults.
+ */
+export function isMySQL84OrNewer(version = '8.0') {
+  const [major, minor = 0] = String(version).split('.').map(Number);
+  return major > 8 || (major === 8 && minor >= 4);
 }
 
 // MariaDB 11.0 replaces the flush-method enum with independent buffering/write-through flags.

@@ -1,18 +1,38 @@
+// Byte units
+const MB = 1024 * 1024;
+const GB = 1024 * MB;
+
 // Constants
 export const CONSTANTS = {
   // Memory allocation percentages
   BUFFER_POOL_PERCENTAGE: 0.7,
-  KEY_BUFFER_PERCENTAGE: 0.1,
-  QUERY_CACHE_PERCENTAGE: 0.03,
-  TMP_TABLE_PERCENTAGE: 0.05,
   LOG_BUFFER_PERCENTAGE: 0.01,
-  SORT_BUFFER_PERCENTAGE: 0.01,
-  READ_BUFFER_PERCENTAGE: 0.005,
-  READ_RND_BUFFER_PERCENTAGE: 0.01,
-  JOIN_BUFFER_PERCENTAGE: 0.005,
+
+  // MyISAM is only used by legacy tables; InnoDB does not use key_buffer_size.
+  KEY_BUFFER_SIZE: 16 * MB,
+
+  // Internal in-memory temporary tables: a share of available memory, clamped per profile.
+  TMP_TABLE: {
+    standard: { percentage: 0.01, min: 32 * MB, max: 256 * MB },
+    analytics: { percentage: 0.02, min: 64 * MB, max: 1 * GB }
+  },
+
+  // Per-session buffers are allocated for each connection that needs them, so they
+  // stay close to the server defaults instead of scaling with RAM.
+  SESSION_BUFFERS: {
+    standard: { sort: 1 * MB, join: 1 * MB, read: 256 * 1024, readRnd: 512 * 1024 },
+    analytics: { sort: 4 * MB, join: 4 * MB, read: 1 * MB, readRnd: 2 * MB }
+  },
+
+  // Memory per connection beyond the session buffers (thread stack, net buffers).
+  CONNECTION_OVERHEAD_BYTES: 1 * MB,
+
+  // Redo log: MySQL's innodb_dedicated_server sizes it at half a GB per logical CPU, up to 16GB.
+  REDO_LOG_PER_CORE: 512 * MB,
+  MIN_REDO_LOG_SIZE: 256 * MB,
+  MAX_REDO_LOG_SIZE: 16 * GB,
 
   // InnoDB settings
-  LOG_FILE_RATIO: 0.25,
   FLUSH_LOG_AT_TRX_COMMIT: 1,
   FILE_PER_TABLE: 1,
   THREAD_CONCURRENCY: 0,
@@ -23,12 +43,12 @@ export const CONSTANTS = {
   // Minimum viable memory available to MySQL/MariaDB (GB)
   MIN_VIABLE_MEMORY_GB: 1,
 
-  // Buffer limits (in bytes)
-  MAX_LOG_BUFFER_SIZE: 16 * 1024 * 1024, // 16MB
-  MAX_SORT_BUFFER_SIZE: 8 * 1024 * 1024, // 8MB
-  MAX_READ_BUFFER_SIZE: 4 * 1024 * 1024, // 4MB
-  MAX_READ_RND_BUFFER_SIZE: 8 * 1024 * 1024, // 8MB
-  MAX_JOIN_BUFFER_SIZE: 4 * 1024 * 1024, // 4MB
+  // CPU cores assumed when none are given
+  DEFAULT_CPU_CORES: 4,
+  MAX_CPU_CORES: 256,
+
+  // Buffer limits (in bytes); MySQL 8.4 defaults innodb_log_buffer_size to 64MB
+  MAX_LOG_BUFFER_SIZE: 64 * MB,
 
   // Performance scoring
   SCORE_WEIGHTS: {
@@ -39,11 +59,12 @@ export const CONSTANTS = {
     ioSettings: 20
   },
 
-  // Storage type multipliers for IO capacity
-  STORAGE_IO_MULTIPLIERS: {
-    nvme: 200,
-    ssd: 100,
-    hdd: 50
+  // innodb_io_capacity is the IOPS budget for background flushing and depends on the
+  // storage device, not on RAM. Benchmark the disk (e.g. fio) and adjust.
+  STORAGE_IO_CAPACITY: {
+    nvme: { capacity: 10000, max: 20000 },
+    ssd: { capacity: 2000, max: 4000 },
+    hdd: { capacity: 200, max: 400 }
   },
 
   // Server size thresholds (in GB) for tiered calculations
@@ -93,20 +114,6 @@ export const CONSTANTS = {
     MEDIUM_LARGE: 1000,
     MEDIUM: 500,
     SMALL: 300
-  },
-
-  // NVMe IO capacity multipliers by server size
-  NVME_IO_MULTIPLIERS: {
-    VERY_LARGE: 2.5,
-    LARGE: 2.0,
-    MEDIUM_LARGE: 1.5,
-    DEDICATED_MEDIUM: 1.3
-  },
-
-  // SSD IO capacity multipliers
-  SSD_IO_MULTIPLIERS: {
-    DEDICATED_MEDIUM: 1.3,
-    LARGE: 1.2
   },
 
   // Memory ratio thresholds
@@ -264,29 +271,27 @@ export function determineFlushMethod(osType = 'linux') {
 // Storage type optimizations
 export function getStorageOptimizations(storageType = 'ssd') {
   const optimizations = {
-    nvme: {
-      ioCapacityMultiplier: CONSTANTS.STORAGE_IO_MULTIPLIERS.nvme,
-      flushNeighbors: 0,
-      readAheadSize: '16M'
-    },
-    ssd: {
-      ioCapacityMultiplier: CONSTANTS.STORAGE_IO_MULTIPLIERS.ssd,
-      flushNeighbors: 0,
-      readAheadSize: '16M'
-    },
-    hdd: {
-      ioCapacityMultiplier: CONSTANTS.STORAGE_IO_MULTIPLIERS.hdd,
-      flushNeighbors: 1,
-      readAheadSize: '256K'
-    }
+    nvme: { ioCapacity: CONSTANTS.STORAGE_IO_CAPACITY.nvme, flushNeighbors: 0 },
+    ssd: { ioCapacity: CONSTANTS.STORAGE_IO_CAPACITY.ssd, flushNeighbors: 0 },
+    hdd: { ioCapacity: CONSTANTS.STORAGE_IO_CAPACITY.hdd, flushNeighbors: 1 }
   };
-  
+
   return optimizations[storageType] || optimizations.ssd;
 }
 
+/**
+ * Logical CPU cores from the inputs, bounded to a sane range.
+ */
+export function normalizeCpuCores(cpuCores) {
+  const cores = Math.floor(Number(cpuCores));
+  return Number.isFinite(cores) && cores >= 1
+    ? Math.min(cores, CONSTANTS.MAX_CPU_CORES)
+    : CONSTANTS.DEFAULT_CPU_CORES;
+}
+
 // Performance calculation helpers
-export function calculateBufferPoolInstances(bufferPoolSize, totalMemoryGB) {
-  if (bufferPoolSize <= 1 * 1024 * 1024 * 1024) {
+export function calculateBufferPoolInstances(bufferPoolSize, totalMemoryGB, cpuCores = CONSTANTS.DEFAULT_CPU_CORES) {
+  if (bufferPoolSize <= 1 * GB) {
     return 1;
   }
 
@@ -297,7 +302,7 @@ export function calculateBufferPoolInstances(bufferPoolSize, totalMemoryGB) {
     return 1;
   }
 
-  // Target ~1 instance per 1-2 GB; hard cap at 64 (MySQL/MariaDB limit)
+  // Target ~1 instance per 1-2 GB; more instances than cores only add overhead; hard cap at 64
   let instances;
 
   if (bufferPoolGB >= 64) {
@@ -310,16 +315,45 @@ export function calculateBufferPoolInstances(bufferPoolSize, totalMemoryGB) {
     instances = Math.min(Math.ceil(bufferPoolGB), 16);
   }
 
-  return Math.min(instances, 64);
+  return Math.max(1, Math.min(instances, cpuCores, 64));
 }
 
-export function calculateIOThreads(totalMemoryGB) {
-  let threads;
-  if (totalMemoryGB >= 128) threads = 16;
-  else if (totalMemoryGB >= 64) threads = 12;
-  else if (totalMemoryGB >= 16) threads = 8;
-  else threads = 4;
-  return { read: threads, write: threads };
+/**
+ * InnoDB I/O threads follow the CPU count: MySQL 8.4 defaults reads to half the
+ * logical CPUs (at least 4); writes need fewer threads.
+ */
+export function calculateIOThreads(cpuCores) {
+  return {
+    read: clamp(Math.floor(cpuCores / 2), 4, 64),
+    write: clamp(Math.ceil(cpuCores / 4), 4, 64)
+  };
+}
+
+/**
+ * Purge threads: one per four cores, between 1 and 4 (the MariaDB default and MySQL's
+ * default above 16 cores). More only helps write-heavy servers with a long history list.
+ */
+export function calculatePurgeThreads(cpuCores) {
+  return clamp(Math.floor(cpuCores / 4), 1, 4);
+}
+
+/**
+ * Redo log size: half a GB per core, between 256MB and 16GB, and never larger than
+ * the buffer pool, whose dirty pages are all the redo log has to cover.
+ */
+export function calculateRedoLogSize(cpuCores, bufferPoolSize) {
+  const bySize = clamp(cpuCores * CONSTANTS.REDO_LOG_PER_CORE, CONSTANTS.MIN_REDO_LOG_SIZE, CONSTANTS.MAX_REDO_LOG_SIZE);
+  const bufferPoolMb = Math.floor(bufferPoolSize / MB) * MB;
+  return Math.min(bySize, Math.max(CONSTANTS.MIN_REDO_LOG_SIZE, bufferPoolMb));
+}
+
+/**
+ * In-memory temporary table limit (tmp_table_size and max_heap_table_size).
+ */
+export function calculateTmpTableSize(availableMemoryBytes, profile = 'standard') {
+  const { percentage, min, max } = CONSTANTS.TMP_TABLE[profile] || CONSTANTS.TMP_TABLE.standard;
+  const size = clamp(Math.floor(availableMemoryBytes * percentage), min, max);
+  return Math.floor(size / MB) * MB;
 }
 
 export function calculateTableSettings(totalMemoryGB, maxConnections) {

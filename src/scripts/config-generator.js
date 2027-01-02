@@ -51,7 +51,7 @@ export class ConfigGenerator {
     } = options;
 
     const dbEngine = inputs.dbEngine || 'mysql';
-    const dbVersion = inputs.dbVersion || '8.0';
+    const dbVersion = inputs.dbVersion || '8.4';
 
     const config = this.buildMyCnfSections(calculations, inputs, {
       includeComments,
@@ -146,10 +146,12 @@ export class ConfigGenerator {
     lines.push('# Memory Settings');
     lines.push(`innodb_buffer_pool_size        = ${fmt(calculations.innodb_buffer_pool_size)}`);
     if (getMySQLSettingName('innodb_buffer_pool_instances', inputs)) lines.push(`innodb_buffer_pool_instances   = ${calculations.innodb_buffer_pool_instances}`);
+    lines.push('# MyISAM only; InnoDB tables do not use the key buffer');
     lines.push(`key_buffer_size                = ${fmt(calculations.key_buffer_size)}`);
 
-    // Query cache: removed in MySQL 8.0+, still available in MariaDB
+    // Query cache: removed in MySQL 8.0+; MariaDB still has it, but it serializes on a global mutex
     if (isMariaDB) {
+      lines.push('# Query cache off: it serializes on a global mutex and is invalidated by every write');
       lines.push(`query_cache_size               = ${fmt(calculations.query_cache_size)}`);
       lines.push(`query_cache_type               = ${calculations.query_cache_size > 0 ? 1 : 0}`);
     } else {
@@ -158,6 +160,7 @@ export class ConfigGenerator {
 
     lines.push(`tmp_table_size                 = ${fmt(calculations.tmp_table_size)}`);
     lines.push(`max_heap_table_size            = ${fmt(calculations.tmp_table_size)}`);
+    lines.push('# Per-session buffers: allocated per connection, so keep them small');
     lines.push(`sort_buffer_size               = ${fmt(calculations.sort_buffer_size)}`);
     lines.push(`read_buffer_size               = ${fmt(calculations.read_buffer_size)}`);
     lines.push(`read_rnd_buffer_size           = ${fmt(calculations.read_rnd_buffer_size)}`);
@@ -186,11 +189,10 @@ export class ConfigGenerator {
 
     // Thread handling: MariaDB has built-in thread pool, MySQL uses thread_cache
     if (isMariaDB) {
-      const threadPoolSize = Math.min(Math.max(4, Math.ceil(calculations.max_connections / 20)), 64);
       lines.push('');
-      lines.push('# Thread Pool (built-in MariaDB feature)');
+      lines.push('# Thread Pool (built-in MariaDB feature); one thread group per CPU core');
       lines.push('thread_handling                = pool-of-threads');
-      lines.push(`thread_pool_size               = ${threadPoolSize}`);
+      lines.push(`thread_pool_size               = ${calculations.thread_pool_size}`);
       lines.push(`thread_pool_max_threads        = ${calculations.max_connections}`);
       lines.push('thread_pool_idle_timeout       = 60');
       lines.push('thread_pool_stall_limit        = 500');
@@ -205,8 +207,10 @@ export class ConfigGenerator {
     // MySQL 8.4+ uses innodb_redo_log_capacity; older MySQL and MariaDB use innodb_log_file_size
     if (isMySQL84plus) {
       // As of MySQL 8.0.30 the redo log is a single pool; capacity equals the former log_file_size directly
+      lines.push('# Redo log: about an hour of peak writes; this estimate is half a GB per CPU core');
       lines.push(`innodb_redo_log_capacity       = ${fmt(calculations.innodb_log_file_size)}`);
     } else {
+      lines.push('# Redo log: about an hour of peak writes; this estimate is half a GB per CPU core');
       lines.push(`innodb_log_file_size           = ${fmt(calculations.innodb_log_file_size)}`);
     }
 
@@ -228,6 +232,7 @@ export class ConfigGenerator {
     lines.push('innodb_stats_on_metadata       = 0');
     lines.push('innodb_adaptive_flushing       = 1');
     lines.push(`innodb_flush_neighbors         = ${calculations.innodb_flush_neighbors}`);
+    lines.push('# Adaptive hash index off (MySQL 8.4 / MariaDB 10.5+ default); enable only after measuring');
     lines.push(`innodb_adaptive_hash_index     = ${calculations.innodb_adaptive_hash_index}`);
     if (getMySQLSettingName('innodb_change_buffering', inputs)) lines.push(`innodb_change_buffering        = ${calculations.innodb_change_buffering}`);
     lines.push(`innodb_doublewrite             = ${calculations.innodb_doublewrite}`);
@@ -269,8 +274,9 @@ export class ConfigGenerator {
         lines.push('expire_logs_days               = 10');
       }
       lines.push('max_binlog_size                = 100M');
-      lines.push('binlog_format                  = ROW');
       if (isMariaDB) {
+        // MariaDB defaults to MIXED; MySQL defaults to ROW and deprecated binlog_format in 8.0.34
+        lines.push('binlog_format                  = ROW');
         // MariaDB uses slave_parallel_threads, including current LTS releases.
         const parallelThreads = Math.min(4, Math.ceil(calculations.max_connections / 25));
         lines.push(`slave_parallel_threads         = ${parallelThreads}`);
@@ -558,7 +564,7 @@ max_allowed_packet             = ${calculations.max_allowed_packet}`;
 
     const { serviceName = results.inputs.dbEngine === 'mariadb' ? 'mariadb' : 'mysql' } = options;
     const engine = results.inputs.dbEngine === 'mariadb' ? 'mariadb' : 'mysql';
-    const software = normalizeSoftware(`${engine}-${results.inputs.dbVersion || '8.0'}`);
+    const software = normalizeSoftware(`${engine}-${results.inputs.dbVersion || '8.4'}`);
     const [, version] = software.split('-');
     return [
       `# Docker Compose ${engine === 'mariadb' ? 'MariaDB' : 'MySQL'} Configuration`,
@@ -908,6 +914,10 @@ ${myCnfContent.split('\n').map(line => '    ' + line).join('\n')}
       generated: Date.now()
     });
 
+    if (inputs.cpuCores) {
+      params.set('cpuCores', inputs.cpuCores);
+    }
+
     params.set('dbSoftware', normalizeSoftware(`${inputs.dbEngine || inputs.dbType || 'mysql'}-${inputs.dbVersion || 'current'}`, inputs.dbType));
 
     if (inputs.dbType && inputs.dbType !== 'mysql') {
@@ -931,6 +941,7 @@ ${myCnfContent.split('\n').map(line => '    ' + line).join('\n')}
     const totalMemory = this.validateNumericParam(params.get('totalMemory'), 1, 512, 16);
     const reservedMemory = this.validateNumericParam(params.get('reservedMemory'), 0, 256, 0);
     const otherTasksMemory = this.validateNumericParam(params.get('otherTasksMemory'), 0, 256, 0);
+    const cpuCores = Math.round(this.validateNumericParam(params.get('cpuCores'), 1, 256, 4));
 
     // Validate enum values
     const validOsTypes = ['linux', 'windows', 'macos'];
@@ -955,6 +966,7 @@ ${myCnfContent.split('\n').map(line => '    ' + line).join('\n')}
       otherTasksMemory: safeOtherTasksMemory,
       osType,
       storageType,
+      cpuCores,
       template,
       dbType,
       dbSoftware: normalizeSoftware(params.get('dbSoftware'), dbType)

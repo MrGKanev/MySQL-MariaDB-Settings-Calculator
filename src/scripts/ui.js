@@ -1,6 +1,6 @@
 import { normalizeSoftware, getPostgresqlVersion, getMySQLSettingName, MYSQL_DEFAULT_SOFTWARE, POSTGRESQL_DEFAULT_SOFTWARE } from './database-versions.js';
 import { domCache } from './dom-cache.js';
-import { formatBytes, debounce } from './utils.js';
+import { formatBytes, debounce, CONSTANTS } from './utils.js';
 import { mysqlCalculator } from './calculations.js';
 import { postgresqlCalculator } from './pg-calculations.js';
 import { templateManager } from './templates.js';
@@ -64,7 +64,7 @@ export class UIManager {
     });
 
     // Memory input changes
-    ['totalMemory', 'reservedMemory', 'otherTasksMemory'].forEach(id => {
+    ['totalMemory', 'reservedMemory', 'otherTasksMemory', ...(this.currentDbType === 'postgresql' ? [] : ['cpuCores'])].forEach(id => {
       domCache.addEventListener(id, 'input', () => {
         this.debouncedCalculate();
       });
@@ -623,6 +623,7 @@ export class UIManager {
       otherTasksMemory: parseFloat(domCache.getValue('otherTasksMemory')) || 0,
       osType: domCache.getValue('osType') || 'linux',
       storageType: domCache.getValue('storageType') || 'ssd',
+      ...(this.currentDbType === 'postgresql' ? {} : { cpuCores: parseInt(domCache.getValue('cpuCores'), 10) || CONSTANTS.DEFAULT_CPU_CORES }),
       template: domCache.getValue('workloadTemplate') || 'custom',
       dbType: this.currentDbType,
       dbEngine,
@@ -769,7 +770,7 @@ export class UIManager {
         : value;
 
       const { dbEngine, dbVersion } = inputs;
-      const mysqlVersion = dbEngine === 'mysql' ? (dbVersion || '8.0') : '8.0';
+      const mysqlVersion = dbEngine === 'mysql' ? (dbVersion || '8.4') : '8.4';
       const docUrl = dbEngine === 'mariadb'
         ? (configName.startsWith('innodb_')
           ? `https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-system-variables#${configName}`
@@ -1325,6 +1326,9 @@ export class UIManager {
     domCache.setValue('otherTasksMemorySlider', 0);
     domCache.setValue('osType', 'linux');
     domCache.setValue('storageType', 'ssd');
+    if (this.currentDbType !== 'postgresql') {
+      domCache.setValue('cpuCores', CONSTANTS.DEFAULT_CPU_CORES);
+    }
     domCache.setValue('workloadTemplate', 'custom');
 
     if (this.currentDbType !== 'postgresql') {

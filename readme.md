@@ -11,7 +11,7 @@ A web-based tool for generating optimized database configurations based on your 
 ## Features
 
 - **MySQL / MariaDB** and **PostgreSQL** — two separate SEO-indexed pages
-- Version-specific exports: MySQL 8.0/8.4; MariaDB 10.6/10.11/11.4/11.8/12.3; PostgreSQL 14–18
+- Version-specific exports: MySQL 8.0/8.4/9.7; MariaDB 10.6/10.11/11.4/11.8/12.3; PostgreSQL 14–18
 - MariaDB 10.6 is retained for existing servers and marked as past community support; PostgreSQL defaults to 18
 - Selected database version is preserved in shared URLs and container exports
 - Memory-based calculations with OS and application memory reservation
@@ -74,10 +74,16 @@ Version compatibility references:
 
 | Setting | Formula |
 |---------|---------|
-| `innodb_buffer_pool_size` | 70% of available memory |
+| `innodb_buffer_pool_size` | 50–85% of available memory (server size, dedicated or shared, template) |
 | `max_connections` | ~100 per GB (capped by workload) |
-| `innodb_log_file_size` | 25% of buffer pool |
-| `innodb_io_capacity` | 100–2000 based on storage type |
+| `innodb_redo_log_capacity` / `innodb_log_file_size` | 0.5 GB per CPU core, 256 MB–16 GB, at most the buffer pool |
+| `innodb_io_capacity` | 200 (HDD), 2000 (SSD), 10000 (NVMe); benchmark your disk |
+| I/O, purge and thread pool threads | From the CPU core count |
+| `sort_buffer_size`, `join_buffer_size` | 1 MB (4 MB for OLAP); allocated per connection |
+| `tmp_table_size` | 1% of available memory, 32–256 MB (OLAP: 2%, up to 1 GB) |
+| `key_buffer_size` | 16 MB (MyISAM only) |
+| `query_cache_size` | 0 (MariaDB); removed from MySQL 8.0 |
+| `innodb_adaptive_hash_index` | OFF (MySQL 8.4 / MariaDB 10.5+ default) |
 | `innodb_flush_method` | OS-dependent (O_DIRECT on Linux) |
 
 ### PostgreSQL

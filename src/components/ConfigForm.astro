@@ -1,5 +1,5 @@
 ---
-import { DATABASE_OPTIONS, POSTGRESQL_DEFAULT_SOFTWARE } from '../scripts/database-versions.js';
+import { DATABASE_OPTIONS, MYSQL_DEFAULT_SOFTWARE, POSTGRESQL_DEFAULT_SOFTWARE } from '../scripts/database-versions.js';
 
 interface Props {
   dbType?: 'mysql' | 'postgresql';
@@ -40,7 +40,7 @@ const workloadOptions = isPostgres ? [
       )) : ['mysql', 'mariadb'].map(engine => (
         <optgroup label={engine === 'mysql' ? 'MySQL' : 'MariaDB'}>
           {DATABASE_OPTIONS.filter(option => option.engine === engine).map(option => (
-            <option value={option.value}>{option.label}</option>
+            <option value={option.value} selected={option.value === MYSQL_DEFAULT_SOFTWARE}>{option.label}</option>
           ))}
         </optgroup>
       ))}
@@ -48,7 +48,7 @@ const workloadOptions = isPostgres ? [
     <p id="dbSoftware-help" class="mt-1 text-xs text-zinc-500">
       {isPostgres
         ? 'Choose your server version. Configuration and container exports use this version.'
-        : 'Choose your server version. MariaDB 10.6 community maintenance ended in July 2026; retained for existing servers.'}
+        : 'Choose your server version. MySQL 8.0 reached end of life in April 2026 and MariaDB 10.6 community maintenance ended in July 2026; both are kept for existing servers.'}
     </p>
   </div>
 
@@ -147,8 +147,22 @@ const workloadOptions = isPostgres ? [
       <p id="otherTasksMemory-help" class="text-xs text-zinc-500">For web servers, apps, or other services</p>
     </div>
 
-    <!-- OS + Storage in a nested 2-col on larger, stacked on small -->
+    <!-- CPU, OS + Storage stacked in one column -->
     <div class="flex flex-col gap-4">
+      {!isPostgres && (
+        <div class="flex flex-col gap-1.5">
+          <label for="cpuCores" class="text-sm font-semibold text-zinc-700">CPU Cores</label>
+          <input
+            type="number"
+            id="cpuCores"
+            value="4" min="1" max="256" step="1"
+            class="block w-full rounded-lg border border-zinc-300 bg-white px-3 py-2.5 text-zinc-900 shadow-sm focus:border-blue-500 focus:outline-none focus:ring-2 focus:ring-blue-200"
+            placeholder="e.g. 8"
+            aria-describedby="cpuCores-help"
+          />
+          <p id="cpuCores-help" class="text-xs text-zinc-500">Logical CPUs (nproc); sets I/O, purge and thread pool threads and the redo log size</p>
+        </div>
+      )}
       <div class="flex flex-col gap-1.5">
         <label for="osType" class="text-sm font-semibold text-zinc-700">Operating System</label>
         <select

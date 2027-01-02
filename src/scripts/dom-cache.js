@@ -20,6 +20,7 @@ class DOMCache {
       this.elements.otherTasksMemorySlider = document.getElementById('otherTasksMemorySlider');
       this.elements.osType = document.getElementById('osType');
       this.elements.storageType = document.getElementById('storageType');
+      this.elements.cpuCores = document.getElementById('cpuCores');
 
       // Output elements
       this.elements.error = document.getElementById('error');
@@ -85,7 +86,8 @@ class DOMCache {
       otherTasksMemory: 'Memory allocated for other applications and services',
       workloadTemplate: 'Select a predefined configuration template for your workload type',
       osType: 'Choose your server operating system for optimal configuration',
-      storageType: 'Select your storage type for I/O optimization'
+      storageType: 'Select your storage type for I/O optimization',
+      cpuCores: 'Number of logical CPU cores on the database server'
     };
 
     Object.entries(descriptions).forEach(([elementId, description]) => {

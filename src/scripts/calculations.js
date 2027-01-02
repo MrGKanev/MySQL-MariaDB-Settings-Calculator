@@ -1,16 +1,14 @@
-import { CONSTANTS, validateMemoryInputs, determineFlushMethod, getStorageOptimizations, calculateBufferPoolInstances, calculateIOThreads, calculateTableSettings, convertGBToBytes, convertBytesToGB, clamp } from './utils.js';
+import { CONSTANTS, validateMemoryInputs, determineFlushMethod, getStorageOptimizations, calculateBufferPoolInstances, calculateIOThreads, calculatePurgeThreads, calculateRedoLogSize, calculateTmpTableSize, calculateTableSettings, normalizeCpuCores, convertGBToBytes, convertBytesToGB, formatBytes } from './utils.js';
 
 /**
  * Recommendation message constants for better maintainability
  */
 const RECOMMENDATION_MESSAGES = {
   // Log file messages
-  INCREASE_LOG_FILE: "Increase innodb_log_file_size to about 25% of your buffer pool size. This improves write performance by reducing checkpoint frequency.",
-  DECREASE_LOG_FILE: "Your innodb_log_file_size may be too large relative to buffer pool size. Consider reducing it to 20-25% of buffer pool size.",
+  INCREASE_LOG_FILE: "The redo log is small for this buffer pool. Size it to hold about an hour of peak writes: measure how far the log sequence number grows in a busy hour (Innodb_redo_log_current_lsn on MySQL, Innodb_lsn_current on MariaDB) and use that as innodb_redo_log_capacity / innodb_log_file_size.",
 
   // Server-specific messages
   LARGE_SERVER_BUFFER_POOL: "For servers with 16GB+ RAM dedicated primarily to MySQL, consider allocating 70-80% of memory to innodb_buffer_pool_size for optimal performance.",
-  ENABLE_ADAPTIVE_HASH_INDEX: "Enable innodb_adaptive_hash_index on large servers to improve read performance for frequently accessed data patterns.",
 
   // Default message
   OPTIMIZED_CONFIG: "Your MySQL/MariaDB configuration is well optimized for your hardware. Monitor cache hit ratios and query performance to fine-tune further based on your specific workload patterns."
@@ -71,6 +69,7 @@ export class MySQLCalculator {
    */
   performCalculations(inputs, templateSettings) {
     const { totalMemory, reservedMemory, otherTasksMemory, osType, storageType } = inputs;
+    const cpuCores = normalizeCpuCores(inputs.cpuCores);
 
     // Calculate available memory with safeguard
     const availableMemory = Math.max(CONSTANTS.MIN_VIABLE_MEMORY_GB, totalMemory - reservedMemory - otherTasksMemory);
@@ -80,22 +79,22 @@ export class MySQLCalculator {
     const storageOpts = getStorageOptimizations(storageType);
     
     // Base calculations (before template modifications)
-    let calculations = this.calculateBaseSettings(availableMemory, availableMemoryBytes, totalMemory, storageOpts, inputs, templateSettings);
+    let calculations = this.calculateBaseSettings(availableMemory, availableMemoryBytes, totalMemory, storageOpts, inputs, templateSettings, cpuCores);
     
     // Apply template settings if provided
     if (templateSettings) {
-      calculations = this.applyTemplateSettings(calculations, templateSettings, availableMemory, availableMemoryBytes, totalMemory);
+      calculations = this.applyTemplateSettings(calculations, templateSettings, availableMemory, availableMemoryBytes, totalMemory, cpuCores);
     }
 
     // Add OS-specific settings
     calculations.innodb_flush_method = determineFlushMethod(osType);
     
     // Add derived settings
-    calculations = this.calculateDerivedSettings(calculations, totalMemory, availableMemory);
+    calculations = this.calculateDerivedSettings(calculations, totalMemory, cpuCores);
 
     // Store for performance score calculation
     const results = {
-      inputs: { ...inputs, availableMemory },
+      inputs: { ...inputs, cpuCores, availableMemory },
       calculations,
       validationErrors: this.validateInputs(inputs)
     };
@@ -117,8 +116,8 @@ export class MySQLCalculator {
     
     const isLowReservation = memoryReservedRatio < 0.2;
     const isLargeServer = totalMemory >= 8;
-    const isDedicatedTemplate = templateSettings && 
-      ['oltp', 'olap', 'mixed'].includes(templateSettings.name?.toLowerCase());
+    const isDedicatedTemplate = Boolean(templateSettings) &&
+      ['oltp', 'olap', 'mixed'].includes(templateSettings.id);
     
     return (isLowReservation && isLargeServer) || isDedicatedTemplate;
   }
@@ -161,7 +160,7 @@ export class MySQLCalculator {
 
     // Additional workload-based adjustments
     if (templateSettings) {
-      const templateName = templateSettings.name?.toLowerCase();
+      const templateName = templateSettings.id;
 
       // Read-heavy workloads benefit from larger buffer pools
       if (templateName === 'olap') {
@@ -185,7 +184,7 @@ export class MySQLCalculator {
   /**
    * Calculate base MySQL settings without template modifications
    */
-  calculateBaseSettings(availableMemory, availableMemoryBytes, totalMemory, storageOpts, inputs, templateSettings) {
+  calculateBaseSettings(availableMemory, availableMemoryBytes, totalMemory, storageOpts, inputs, templateSettings, cpuCores) {
     // Determine if this is a dedicated database server
     const isDedicated = this.isDedicatedDatabaseServer(inputs, templateSettings);
     
@@ -239,11 +238,15 @@ export class MySQLCalculator {
       maxConnections = Math.min(maxConnections, 300); // Cap at 300 for small servers
     }
 
+    const sessionProfile = templateSettings?.session_profile || 'standard';
+    const sessionBuffers = CONSTANTS.SESSION_BUFFERS[sessionProfile] || CONSTANTS.SESSION_BUFFERS.standard;
+    const bufferPoolSize = Math.floor(availableMemoryBytes * bufferPoolPercentage);
+
     const calculations = {
       // Core InnoDB settings with improved buffer pool calculation
-      innodb_buffer_pool_size: Math.floor(availableMemoryBytes * bufferPoolPercentage),
+      innodb_buffer_pool_size: bufferPoolSize,
       innodb_log_buffer_size: Math.min(
-        Math.floor(availableMemoryBytes * CONSTANTS.LOG_BUFFER_PERCENTAGE),
+        Math.floor(availableMemoryBytes * CONSTANTS.LOG_BUFFER_PERCENTAGE / (1024 * 1024)) * 1024 * 1024,
         CONSTANTS.MAX_LOG_BUFFER_SIZE
       ),
       innodb_flush_log_at_trx_commit: CONSTANTS.FLUSH_LOG_AT_TRX_COMMIT,
@@ -254,75 +257,28 @@ export class MySQLCalculator {
       // Connection settings adjusted for dedicated vs shared, with realistic caps
       max_connections: maxConnections,
 
-      // MyISAM settings
-      key_buffer_size: Math.floor(availableMemoryBytes * CONSTANTS.KEY_BUFFER_PERCENTAGE),
+      // MyISAM only: InnoDB does not use the key buffer, so it stays small
+      key_buffer_size: CONSTANTS.KEY_BUFFER_SIZE,
 
-      // Query cache (commented for MySQL 8+)
-      query_cache_size: Math.floor(availableMemoryBytes * CONSTANTS.QUERY_CACHE_PERCENTAGE),
+      // Query cache stays off: it serializes on a global mutex (MariaDB only; removed from MySQL 8.0)
+      query_cache_size: 0,
 
-      // Temporary tables - adjust based on workload expectations
-      tmp_table_size: Math.floor(availableMemoryBytes * CONSTANTS.TMP_TABLE_PERCENTAGE),
+      // In-memory temporary tables; each one can grow to this size
+      tmp_table_size: calculateTmpTableSize(availableMemoryBytes, sessionProfile),
 
-      // I/O settings with workload considerations
-      innodb_io_capacity: Math.floor(availableMemory * storageOpts.ioCapacityMultiplier),
+      // Background flushing IOPS budget from the storage type
+      innodb_io_capacity: storageOpts.ioCapacity.capacity,
+      innodb_io_capacity_max: storageOpts.ioCapacity.max,
 
-      // Buffer sizes with limits and workload considerations
-      sort_buffer_size: Math.min(
-        Math.floor(availableMemoryBytes * CONSTANTS.SORT_BUFFER_PERCENTAGE),
-        CONSTANTS.MAX_SORT_BUFFER_SIZE
-      ),
-      read_buffer_size: Math.min(
-        Math.floor(availableMemoryBytes * CONSTANTS.READ_BUFFER_PERCENTAGE),
-        CONSTANTS.MAX_READ_BUFFER_SIZE
-      ),
-      read_rnd_buffer_size: Math.min(
-        Math.floor(availableMemoryBytes * CONSTANTS.READ_RND_BUFFER_PERCENTAGE),
-        CONSTANTS.MAX_READ_RND_BUFFER_SIZE
-      ),
-      join_buffer_size: Math.min(
-        Math.floor(availableMemoryBytes * CONSTANTS.JOIN_BUFFER_PERCENTAGE),
-        CONSTANTS.MAX_JOIN_BUFFER_SIZE
-      )
+      // Per-session buffers: allocated per connection, so they stay near the defaults
+      sort_buffer_size: sessionBuffers.sort,
+      read_buffer_size: sessionBuffers.read,
+      read_rnd_buffer_size: sessionBuffers.readRnd,
+      join_buffer_size: sessionBuffers.join
     };
 
-    // Calculate log file size based on buffer pool (25% is optimal for most workloads)
-    calculations.innodb_log_file_size = Math.floor(calculations.innodb_buffer_pool_size * CONSTANTS.LOG_FILE_RATIO);
-
-    // Adjust IO capacity based on server characteristics, storage type, and workload
-    // Modern NVMe drives can handle much higher IOPS than the base calculation suggests
-    const storageType = inputs.storageType || 'ssd';
-
-    if (storageType === 'nvme') {
-      // NVMe systems benefit from more aggressive I/O settings
-      if (totalMemory >= 128) {
-        // Very large NVMe systems: 2.5x boost
-        calculations.innodb_io_capacity = Math.floor(calculations.innodb_io_capacity * 2.5);
-      } else if (totalMemory >= 64) {
-        // Large NVMe systems: 2.0x boost
-        calculations.innodb_io_capacity = Math.floor(calculations.innodb_io_capacity * 2.0);
-      } else if (totalMemory >= 32) {
-        // Medium NVMe systems: 1.5x boost
-        calculations.innodb_io_capacity = Math.floor(calculations.innodb_io_capacity * 1.5);
-      } else if (isDedicated && totalMemory > 16) {
-        // Smaller dedicated NVMe: 1.3x boost
-        calculations.innodb_io_capacity = Math.floor(calculations.innodb_io_capacity * 1.3);
-      }
-    } else if (storageType === 'ssd') {
-      // SSD systems get moderate boosts
-      if (isDedicated && totalMemory > 16) {
-        // Dedicated SSD servers with substantial memory
-        calculations.innodb_io_capacity = Math.floor(calculations.innodb_io_capacity * 1.3);
-      } else if (totalMemory > 32) {
-        // Large SSD servers get moderate boost
-        calculations.innodb_io_capacity = Math.floor(calculations.innodb_io_capacity * 1.2);
-      }
-    }
-    // HDD systems keep conservative settings (no additional boost)
-
-    // Adjust temporary table sizes for analytical workloads
-    if (templateSettings?.name?.toLowerCase() === 'olap') {
-      calculations.tmp_table_size = Math.floor(calculations.tmp_table_size * 1.5);
-    }
+    // Redo log from the CPU count (MySQL's innodb_dedicated_server rule), bounded by the buffer pool
+    calculations.innodb_log_file_size = calculateRedoLogSize(cpuCores, bufferPoolSize);
 
     return calculations;
   }
@@ -330,7 +286,7 @@ export class MySQLCalculator {
   /**
    * Apply template settings to base calculations
    */
-  applyTemplateSettings(baseCalculations, templateSettings, availableMemory, availableMemoryBytes, totalMemory) {
+  applyTemplateSettings(baseCalculations, templateSettings, availableMemory, availableMemoryBytes, totalMemory, cpuCores) {
     const calculations = { ...baseCalculations };
 
     // Apply template percentages
@@ -338,18 +294,7 @@ export class MySQLCalculator {
       calculations.innodb_buffer_pool_size = Math.floor(
         availableMemoryBytes * templateSettings.innodb_buffer_pool_percentage
       );
-    }
-
-    if (templateSettings.innodb_log_file_size_ratio) {
-      calculations.innodb_log_file_size = Math.floor(
-        calculations.innodb_buffer_pool_size * templateSettings.innodb_log_file_size_ratio
-      );
-    }
-
-    if (templateSettings.query_cache_size_percentage !== undefined) {
-      calculations.query_cache_size = Math.floor(
-        availableMemoryBytes * templateSettings.query_cache_size_percentage
-      );
+      calculations.innodb_log_file_size = calculateRedoLogSize(cpuCores, calculations.innodb_buffer_pool_size);
     }
 
     if (templateSettings.max_connections_per_gb) {
@@ -373,38 +318,8 @@ export class MySQLCalculator {
       calculations.max_connections = maxConnections;
     }
 
-    if (templateSettings.sort_buffer_size_percentage) {
-      calculations.sort_buffer_size = Math.min(
-        Math.floor(availableMemoryBytes * templateSettings.sort_buffer_size_percentage),
-        CONSTANTS.MAX_SORT_BUFFER_SIZE
-      );
-    }
-
-    if (templateSettings.join_buffer_size_percentage) {
-      calculations.join_buffer_size = Math.min(
-        Math.floor(availableMemoryBytes * templateSettings.join_buffer_size_percentage),
-        CONSTANTS.MAX_JOIN_BUFFER_SIZE
-      );
-    }
-
-    if (templateSettings.tmp_table_size_percentage) {
-      calculations.tmp_table_size = Math.floor(
-        availableMemoryBytes * templateSettings.tmp_table_size_percentage
-      );
-    }
-
-    if (templateSettings.innodb_io_capacity_per_gb) {
-      calculations.innodb_io_capacity = Math.floor(
-        availableMemory * templateSettings.innodb_io_capacity_per_gb
-      );
-    }
-
     if (templateSettings.innodb_flush_log_at_trx_commit !== undefined) {
       calculations.innodb_flush_log_at_trx_commit = templateSettings.innodb_flush_log_at_trx_commit;
-    }
-
-    if (templateSettings.innodb_flush_neighbors !== undefined) {
-      calculations.innodb_flush_neighbors = templateSettings.innodb_flush_neighbors;
     }
 
     return calculations;
@@ -413,31 +328,33 @@ export class MySQLCalculator {
   /**
    * Calculate derived settings based on main calculations
    */
-  calculateDerivedSettings(calculations, totalMemory, availableMemory) {
+  calculateDerivedSettings(calculations, totalMemory, cpuCores) {
     const enhanced = { ...calculations };
 
-    // Buffer pool instances - critical for performance on larger servers
+    // Buffer pool instances: reduce contention on larger pools, never more than the cores
     enhanced.innodb_buffer_pool_instances = calculateBufferPoolInstances(
       calculations.innodb_buffer_pool_size,
-      totalMemory
+      totalMemory,
+      cpuCores
     );
 
-    // I/O threads - scale with server capability
-    const ioThreads = calculateIOThreads(totalMemory);
+    // I/O and purge threads scale with the CPU count
+    const ioThreads = calculateIOThreads(cpuCores);
     enhanced.innodb_read_io_threads = ioThreads.read;
     enhanced.innodb_write_io_threads = ioThreads.write;
+    enhanced.innodb_purge_threads = calculatePurgeThreads(cpuCores);
+
+    // MySQL defaults page cleaners to the number of buffer pool instances
+    enhanced.innodb_page_cleaners = enhanced.innodb_buffer_pool_instances;
+
+    // MariaDB thread pool: one thread group per CPU core
+    enhanced.thread_pool_size = cpuCores;
 
     // Table settings
     const tableSettings = calculateTableSettings(totalMemory, calculations.max_connections);
     enhanced.table_definition_cache = tableSettings.definitionCache;
     enhanced.table_open_cache = tableSettings.openCache;
     enhanced.open_files_limit = tableSettings.openFilesLimit;
-
-    // Additional InnoDB settings optimized for performance
-    enhanced.innodb_io_capacity_max = Math.floor(calculations.innodb_io_capacity * 2);
-    const pageCleaners = totalMemory > 16 ? Math.min(16, Math.floor(totalMemory / 8)) : 1;
-    enhanced.innodb_page_cleaners = Math.min(pageCleaners, enhanced.innodb_buffer_pool_instances);
-    enhanced.innodb_purge_threads = totalMemory > 16 ? Math.min(32, Math.floor(totalMemory / 4)) : 1;
 
     // Performance schema setting - enable for servers with adequate memory
     enhanced.performance_schema = totalMemory >= 4 ? 1 : 0;
@@ -448,13 +365,14 @@ export class MySQLCalculator {
     // Max allowed packet - larger for modern applications
     enhanced.max_allowed_packet = totalMemory >= 8 ? '32M' : '16M';
 
-    // Add innodb_adaptive_hash_index setting
-    enhanced.innodb_adaptive_hash_index = totalMemory >= 8 ? 1 : 0;
+    // Adaptive hash index: OFF by default in MySQL 8.4 and MariaDB 10.5+, because its
+    // latch contention often costs more than it saves. Enable only after measuring.
+    enhanced.innodb_adaptive_hash_index = 0;
 
-    // Add innodb_change_buffering optimization
-    enhanced.innodb_change_buffering = 'all';
+    // Change buffering: MySQL 8.4 defaults to none (deprecated); MariaDB 11.0 removed it
+    enhanced.innodb_change_buffering = 'none';
 
-    // Add innodb_doublewrite setting (can be disabled for SSDs in some cases)
+    // Doublewrite buffer protects against torn pages; keep it on
     enhanced.innodb_doublewrite = 1;
 
     return enhanced;
@@ -472,7 +390,7 @@ export class MySQLCalculator {
       bufferPoolSize: this.scoreBufferPoolSize(calculations.innodb_buffer_pool_size, availableMemory, totalMemory),
       logFileSize: this.scoreLogFileSize(calculations.innodb_log_file_size, calculations.innodb_buffer_pool_size),
       connections: this.scoreConnections(calculations.max_connections, availableMemory, totalMemory),
-      ioSettings: this.scoreIOSettings(calculations, totalMemory)
+      ioSettings: this.scoreIOSettings(calculations, inputs)
     };
 
     const totalScore = Object.values(scores).reduce((sum, score) => sum + score, 0);
@@ -514,10 +432,10 @@ export class MySQLCalculator {
   }
 
   scoreLogFileSize(logFileSize, bufferPoolSize) {
-    const logFileRatio = logFileSize / bufferPoolSize;
-    // Optimal is around 25% of buffer pool size
-    const deviation = Math.abs(0.25 - logFileRatio);
-    return Math.max(0, Math.round(CONSTANTS.SCORE_WEIGHTS.logFileSize - (deviation * 80)));
+    // The redo log should cover a meaningful share of the buffer pool (at least 1GB or a quarter of it)
+    const target = Math.min(1024 ** 3, bufferPoolSize / 4);
+    if (logFileSize >= target) return CONSTANTS.SCORE_WEIGHTS.logFileSize;
+    return Math.max(0, Math.round(CONSTANTS.SCORE_WEIGHTS.logFileSize * (logFileSize / target)));
   }
 
   scoreConnections(maxConnections, availableMemory, totalMemory) {
@@ -544,17 +462,14 @@ export class MySQLCalculator {
     return Math.max(0, Math.round(CONSTANTS.SCORE_WEIGHTS.connections * (connectionsPerGB / minOptimal)));
   }
 
-  scoreIOSettings(calculations, totalMemory) {
-    const baseIOScore = Math.min(10, calculations.innodb_io_capacity / 200);
-    const ioThreadsScore = Math.min(10, (calculations.innodb_read_io_threads + calculations.innodb_write_io_threads) / 2);
-    
-    // Bonus for properly configured buffer pool instances
-    let instancesBonus = 0;
-    if (calculations.innodb_buffer_pool_instances > 1 && totalMemory >= 8) {
-      instancesBonus = 2;
-    }
-    
-    return Math.min(CONSTANTS.SCORE_WEIGHTS.ioSettings, Math.round(baseIOScore + ioThreadsScore + instancesBonus));
+  scoreIOSettings(calculations, inputs) {
+    // io_capacity comes from the storage type; score how well the thread counts use the CPUs
+    const cpuCores = normalizeCpuCores(inputs.cpuCores);
+    const expected = calculateIOThreads(cpuCores);
+    const threadRatio = Math.min(1,
+      (calculations.innodb_read_io_threads + calculations.innodb_write_io_threads) / (expected.read + expected.write));
+    const ioCapacityScore = calculations.innodb_io_capacity > 0 ? 10 : 0;
+    return Math.round(ioCapacityScore + threadRatio * 10);
   }
 
   generateRecommendations(scores, inputs, calculations) {
@@ -568,9 +483,18 @@ export class MySQLCalculator {
       recommendations.push("NOTE: Your connection count is high. Verify this aligns with your actual concurrent user requirements. Connection pooling is recommended for most applications.");
     }
 
+    // Worst case: every connection allocates its session buffers at the same time
+    const perConnection = calculations.sort_buffer_size + calculations.join_buffer_size +
+      calculations.read_buffer_size + calculations.read_rnd_buffer_size + CONSTANTS.CONNECTION_OVERHEAD_BYTES;
+    const worstCase = calculations.innodb_buffer_pool_size + calculations.innodb_log_buffer_size +
+      calculations.key_buffer_size + calculations.max_connections * perConnection;
+    if (worstCase > convertGBToBytes(availableMemory)) {
+      recommendations.push(`WARNING: If all ${calculations.max_connections} connections allocate their session buffers at once, MySQL could use about ${formatBytes(worstCase)}, more than the ${availableMemory}GB available to it. Lower max_connections or pool connections in the application.`);
+    }
+
     // Warning about buffer pool instances ratio
     const bufferPoolGB = convertBytesToGB(calculations.innodb_buffer_pool_size);
-    const expectedInstances = calculateBufferPoolInstances(calculations.innodb_buffer_pool_size, totalMemory);
+    const expectedInstances = calculateBufferPoolInstances(calculations.innodb_buffer_pool_size, totalMemory, normalizeCpuCores(inputs.cpuCores));
     if (calculations.innodb_buffer_pool_instances < expectedInstances * 0.5 && bufferPoolGB >= 16) {
       recommendations.push(`WARNING: Your buffer pool has ${calculations.innodb_buffer_pool_instances} instances for ${bufferPoolGB.toFixed(1)}GB. Research recommends 1 instance per 1-2GB of buffer pool (${expectedInstances} instances) to reduce contention on larger servers.`);
     }
@@ -607,11 +531,7 @@ export class MySQLCalculator {
 
     // Log file size recommendations
     if (scores.logFileSize < 15) {
-      const logFileRatio = calculations.innodb_log_file_size / calculations.innodb_buffer_pool_size;
-      const recommendation = this.getLogFileSizeRecommendation(logFileRatio);
-      if (recommendation) {
-        recommendations.push(recommendation);
-      }
+      recommendations.push(RECOMMENDATION_MESSAGES.INCREASE_LOG_FILE);
     }
 
     // Connection settings recommendations
@@ -626,21 +546,7 @@ export class MySQLCalculator {
 
     // I/O settings recommendations
     if (scores.ioSettings < 15) {
-      const storageType = inputs.storageType || 'ssd';
-      if (calculations.innodb_io_capacity < availableMemory * 50) {
-        const storageAdvice = storageType === 'nvme'
-          ? "NVMe drives can handle 500+ IOPS per GB"
-          : storageType === 'ssd'
-          ? "SSDs can typically handle 200+ IOPS per GB"
-          : "Consider your storage capabilities";
-        recommendations.push(`Consider increasing innodb_io_capacity based on your storage capabilities. ${storageAdvice}.`);
-      }
-      if (calculations.innodb_read_io_threads < 4 || calculations.innodb_write_io_threads < 4) {
-        recommendations.push("Increase innodb_read_io_threads and innodb_write_io_threads to at least 4 each for better I/O performance on modern hardware.");
-      }
-      if (totalMemory >= 64 && (calculations.innodb_read_io_threads < 12 || calculations.innodb_write_io_threads < 12)) {
-        recommendations.push("Large servers (64GB+) benefit from 12-16 I/O threads to maximize parallel operations on modern storage.");
-      }
+      recommendations.push("Set innodb_read_io_threads and innodb_write_io_threads from the server's CPU count, and innodb_io_capacity from a benchmark of the disk (for example with fio).");
     }
 
     // Additional server-specific recommendations
@@ -657,19 +563,6 @@ export class MySQLCalculator {
   }
 
   /**
-   * Get log file size recommendation
-   */
-  getLogFileSizeRecommendation(logFileRatio) {
-    if (logFileRatio < 0.2) {
-      return RECOMMENDATION_MESSAGES.INCREASE_LOG_FILE;
-    }
-    if (logFileRatio > 0.3) {
-      return RECOMMENDATION_MESSAGES.DECREASE_LOG_FILE;
-    }
-    return null;
-  }
-
-  /**
    * Get server-specific recommendations
    */
   getServerSpecificRecommendations(calculations, totalMemory) {
@@ -677,10 +570,6 @@ export class MySQLCalculator {
 
     if (totalMemory >= 16 && calculations.innodb_buffer_pool_size / convertGBToBytes(totalMemory) < 0.6) {
       recommendations.push(RECOMMENDATION_MESSAGES.LARGE_SERVER_BUFFER_POOL);
-    }
-
-    if (totalMemory >= 32 && !calculations.innodb_adaptive_hash_index) {
-      recommendations.push(RECOMMENDATION_MESSAGES.ENABLE_ADAPTIVE_HASH_INDEX);
     }
 
     return recommendations;
