@@ -81,8 +81,8 @@ Version compatibility references:
 | I/O, purge and thread pool threads | From the CPU core count |
 | `sort_buffer_size`, `join_buffer_size` | 1 MB (4 MB for OLAP); allocated per connection |
 | `tmp_table_size` | 1% of available memory, 32–256 MB (OLAP: 2%, up to 1 GB) |
-| `key_buffer_size` | 16 MB (MyISAM only) |
-| `query_cache_size` | 0 (MariaDB); removed from MySQL 8.0 |
+| `key_buffer_size` | 16 MB; 10% of available memory (from the buffer pool) when the server has MyISAM tables |
+| `query_cache_size` | 0 (MariaDB); opt-in 32–64 MB for few cores and read-mostly data; removed from MySQL 8.0 |
 | `innodb_adaptive_hash_index` | OFF (MySQL 8.4 / MariaDB 10.5+ default) |
 | `innodb_flush_method` | OS-dependent (O_DIRECT on Linux) |
 

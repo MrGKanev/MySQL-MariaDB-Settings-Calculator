@@ -1,5 +1,5 @@
 import { normalizeSoftware, getPostgresqlVersion, getMySQLSettingName, getMariaDBFlushSettings } from './database-versions.js';
-import { formatBytesMySQL, formatBytesPostgreSQL } from './utils.js';
+import { CONSTANTS, formatBytesMySQL, formatBytesPostgreSQL } from './utils.js';
 
 /**
  * Configuration Generator for MySQL/MariaDB
@@ -146,14 +146,23 @@ export class ConfigGenerator {
     lines.push('# Memory Settings');
     lines.push(`innodb_buffer_pool_size        = ${fmt(calculations.innodb_buffer_pool_size)}`);
     if (getMySQLSettingName('innodb_buffer_pool_instances', inputs)) lines.push(`innodb_buffer_pool_instances   = ${calculations.innodb_buffer_pool_instances}`);
-    lines.push('# MyISAM only; InnoDB tables do not use the key buffer');
+    lines.push(inputs.myisamTables
+      ? '# MyISAM index cache (the server has MyISAM tables)'
+      : '# MyISAM only; InnoDB tables do not use the key buffer');
     lines.push(`key_buffer_size                = ${fmt(calculations.key_buffer_size)}`);
 
     // Query cache: removed in MySQL 8.0+; MariaDB still has it, but it serializes on a global mutex
     if (isMariaDB) {
-      lines.push('# Query cache off: it serializes on a global mutex and is invalidated by every write');
-      lines.push(`query_cache_size               = ${fmt(calculations.query_cache_size)}`);
-      lines.push(`query_cache_type               = ${calculations.query_cache_size > 0 ? 1 : 0}`);
+      if (calculations.query_cache_size > 0) {
+        lines.push('# Query cache: only for few cores and read-mostly data; check Qcache_hits vs Com_select');
+        lines.push(`query_cache_size               = ${fmt(calculations.query_cache_size)}`);
+        lines.push('query_cache_type               = 1');
+        lines.push(`query_cache_limit              = ${fmt(CONSTANTS.QUERY_CACHE.limit)}`);
+      } else {
+        lines.push('# Query cache off: it serializes on a global mutex and is invalidated by every write');
+        lines.push(`query_cache_size               = ${fmt(calculations.query_cache_size)}`);
+        lines.push('query_cache_type               = 0');
+      }
     } else {
       lines.push('# query_cache is removed in MySQL 8.0+');
     }
@@ -917,6 +926,12 @@ ${myCnfContent.split('\n').map(line => '    ' + line).join('\n')}
     if (inputs.cpuCores) {
       params.set('cpuCores', inputs.cpuCores);
     }
+    if (inputs.myisamTables) {
+      params.set('myisam', '1');
+    }
+    if (inputs.queryCache) {
+      params.set('queryCache', '1');
+    }
 
     params.set('dbSoftware', normalizeSoftware(`${inputs.dbEngine || inputs.dbType || 'mysql'}-${inputs.dbVersion || 'current'}`, inputs.dbType));
 
@@ -966,7 +981,11 @@ ${myCnfContent.split('\n').map(line => '    ' + line).join('\n')}
       otherTasksMemory: safeOtherTasksMemory,
       osType,
       storageType,
-      cpuCores,
+      ...(dbType === 'postgresql' ? {} : {
+        cpuCores,
+        myisamTables: params.get('myisam') === '1',
+        queryCache: params.get('queryCache') === '1'
+      }),
       template,
       dbType,
       dbSoftware: normalizeSoftware(params.get('dbSoftware'), dbType)

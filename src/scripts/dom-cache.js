@@ -21,6 +21,8 @@ class DOMCache {
       this.elements.osType = document.getElementById('osType');
       this.elements.storageType = document.getElementById('storageType');
       this.elements.cpuCores = document.getElementById('cpuCores');
+      this.elements.myisamTables = document.getElementById('myisamTables');
+      this.elements.queryCache = document.getElementById('queryCache');
 
       // Output elements
       this.elements.error = document.getElementById('error');

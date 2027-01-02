@@ -71,7 +71,7 @@ export class UIManager {
     });
 
     // System configuration changes
-    ['osType', 'storageType', 'dbSoftware'].forEach(id => {
+    ['osType', 'storageType', 'dbSoftware', ...(this.currentDbType === 'postgresql' ? [] : ['myisamTables', 'queryCache'])].forEach(id => {
       domCache.addEventListener(id, 'change', () => {
         this.debouncedCalculate();
       });
@@ -623,11 +623,27 @@ export class UIManager {
       otherTasksMemory: parseFloat(domCache.getValue('otherTasksMemory')) || 0,
       osType: domCache.getValue('osType') || 'linux',
       storageType: domCache.getValue('storageType') || 'ssd',
-      ...(this.currentDbType === 'postgresql' ? {} : { cpuCores: parseInt(domCache.getValue('cpuCores'), 10) || CONSTANTS.DEFAULT_CPU_CORES }),
+      ...(this.currentDbType === 'postgresql' ? {} : this.collectMySQLOptions(dbEngine)),
       template: domCache.getValue('workloadTemplate') || 'custom',
       dbType: this.currentDbType,
       dbEngine,
       dbVersion
+    };
+  }
+
+  /**
+   * MySQL/MariaDB-only inputs. The query cache option only applies to MariaDB, so it is
+   * disabled for MySQL.
+   */
+  collectMySQLOptions(dbEngine) {
+    const queryCache = domCache.get('queryCache');
+    if (queryCache) {
+      queryCache.disabled = dbEngine !== 'mariadb';
+    }
+    return {
+      cpuCores: parseInt(domCache.getValue('cpuCores'), 10) || CONSTANTS.DEFAULT_CPU_CORES,
+      myisamTables: Boolean(domCache.get('myisamTables')?.checked),
+      queryCache: dbEngine === 'mariadb' && Boolean(queryCache?.checked)
     };
   }
 
@@ -1196,6 +1212,10 @@ export class UIManager {
       if (key === 'dbType' || key === 'template') return;
       const element = domCache.get(key);
       if (element) {
+        if (element.type === 'checkbox') {
+          element.checked = Boolean(value);
+          return;
+        }
         element.value = value;
 
         // Also update corresponding slider
@@ -1328,6 +1348,8 @@ export class UIManager {
     domCache.setValue('storageType', 'ssd');
     if (this.currentDbType !== 'postgresql') {
       domCache.setValue('cpuCores', CONSTANTS.DEFAULT_CPU_CORES);
+      domCache.get('myisamTables').checked = false;
+      domCache.get('queryCache').checked = false;
     }
     domCache.setValue('workloadTemplate', 'custom');
 

@@ -108,3 +108,55 @@ test('warns when worst-case connection memory exceeds the available memory', () 
   const { recommendations } = calculator.calculatePerformanceScore(results);
   assert.ok(recommendations.some(text => text.includes('session buffers at once')));
 });
+
+test('MyISAM tables get a key buffer taken from the buffer pool', () => {
+  const innodbOnly = calculate({ dbEngine: 'mysql', dbVersion: '8.4' }).calculations;
+  const myisam = calculate({ dbEngine: 'mysql', dbVersion: '8.4', myisamTables: true }).calculations;
+
+  assert.equal(innodbOnly.key_buffer_size, 16 * MB);
+  assert.ok(myisam.key_buffer_size > 2 * GB);
+  assert.equal(
+    innodbOnly.innodb_buffer_pool_size - myisam.innodb_buffer_pool_size,
+    myisam.key_buffer_size - innodbOnly.key_buffer_size
+  );
+
+  const withTemplate = calculate({ dbEngine: 'mysql', dbVersion: '8.4', myisamTables: true }, WORKLOAD_TEMPLATES.oltp).calculations;
+  assert.ok(withTemplate.innodb_buffer_pool_size < calculate({ dbEngine: 'mysql', dbVersion: '8.4' }, WORKLOAD_TEMPLATES.oltp).calculations.innodb_buffer_pool_size);
+});
+
+test('query cache is opt-in and only on MariaDB', () => {
+  const mariadb = generator.generateConfig(calculate({ dbEngine: 'mariadb', dbVersion: '11.8', queryCache: true }));
+  assert.equal(setting(mariadb, 'query_cache_size'), '64M');
+  assert.equal(setting(mariadb, 'query_cache_type'), '1');
+  assert.equal(setting(mariadb, 'query_cache_limit'), '1M');
+
+  const small = calculate({ dbEngine: 'mariadb', dbVersion: '11.8', queryCache: true, totalMemory: 4, reservedMemory: 1, otherTasksMemory: 0 });
+  assert.equal(small.calculations.query_cache_size, 32 * MB);
+
+  const mysql = generator.generateConfig(calculate({ dbEngine: 'mysql', dbVersion: '8.4', queryCache: true }));
+  assert.equal(setting(mysql, 'query_cache_size'), undefined);
+  assert.equal(calculate({ dbEngine: 'mysql', dbVersion: '8.4', queryCache: true }).calculations.query_cache_size, 0);
+});
+
+test('query cache on many cores gets a warning', () => {
+  const calculator = new MySQLCalculator();
+  const warns = cpuCores => calculator
+    .calculatePerformanceScore(calculator.calculate({ ...base, dbEngine: 'mariadb', dbVersion: '11.8', queryCache: true, cpuCores }))
+    .recommendations.some(text => text.includes('query cache is on'));
+  assert.equal(warns(2), false);
+  assert.equal(warns(16), true);
+});
+
+test('shared links keep the MyISAM and query cache options', () => {
+  const previous = globalThis.window;
+  try {
+    const url = generator.generateShareableURL({ inputs: { ...base, dbEngine: 'mariadb', dbVersion: '11.8', myisamTables: true, queryCache: true } }, 'https://example.com/');
+    globalThis.window = { location: { search: new URL(url).search } };
+    const loaded = generator.loadFromURL();
+    assert.equal(loaded.myisamTables, true);
+    assert.equal(loaded.queryCache, true);
+
+    globalThis.window = { location: { search: '?totalMemory=16&dbType=postgresql&cpuCores=8' } };
+    assert.equal(generator.loadFromURL().cpuCores, undefined);
+  } finally { globalThis.window = previous; }
+});

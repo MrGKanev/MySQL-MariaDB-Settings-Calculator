@@ -10,6 +10,13 @@ export const CONSTANTS = {
 
   // MyISAM is only used by legacy tables; InnoDB does not use key_buffer_size.
   KEY_BUFFER_SIZE: 16 * MB,
+  // With MyISAM tables in use: a share of available memory for their indexes, taken
+  // from the buffer pool so the total stays the same.
+  MYISAM_KEY_BUFFER: { percentage: 0.1, min: 32 * MB, max: 4 * GB },
+
+  // MariaDB query cache when opted in: small, because every write to a table empties
+  // its entries and a large cache takes longer to invalidate under the global lock.
+  QUERY_CACHE: { size: 64 * MB, smallServerSize: 32 * MB, smallServerMemoryGB: 4, limit: 1 * MB, maxCores: 4 },
 
   // Internal in-memory temporary tables: a share of available memory, clamped per profile.
   TMP_TABLE: {
@@ -345,6 +352,25 @@ export function calculateRedoLogSize(cpuCores, bufferPoolSize) {
   const bySize = clamp(cpuCores * CONSTANTS.REDO_LOG_PER_CORE, CONSTANTS.MIN_REDO_LOG_SIZE, CONSTANTS.MAX_REDO_LOG_SIZE);
   const bufferPoolMb = Math.floor(bufferPoolSize / MB) * MB;
   return Math.min(bySize, Math.max(CONSTANTS.MIN_REDO_LOG_SIZE, bufferPoolMb));
+}
+
+/**
+ * key_buffer_size: 16MB when only InnoDB is used, a share of available memory when
+ * MyISAM tables are in use.
+ */
+export function calculateKeyBufferSize(availableMemoryBytes, hasMyisamTables = false) {
+  if (!hasMyisamTables) return CONSTANTS.KEY_BUFFER_SIZE;
+  const { percentage, min, max } = CONSTANTS.MYISAM_KEY_BUFFER;
+  return Math.floor(clamp(availableMemoryBytes * percentage, min, max) / MB) * MB;
+}
+
+/**
+ * Query cache size: only on MariaDB and only when opted in.
+ */
+export function calculateQueryCacheSize(inputs, availableMemoryGB) {
+  if (inputs.dbEngine !== 'mariadb' || !inputs.queryCache) return 0;
+  const { size, smallServerSize, smallServerMemoryGB } = CONSTANTS.QUERY_CACHE;
+  return availableMemoryGB < smallServerMemoryGB ? smallServerSize : size;
 }
 
 /**

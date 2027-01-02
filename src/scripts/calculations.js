@@ -1,4 +1,4 @@
-import { CONSTANTS, validateMemoryInputs, determineFlushMethod, getStorageOptimizations, calculateBufferPoolInstances, calculateIOThreads, calculatePurgeThreads, calculateRedoLogSize, calculateTmpTableSize, calculateTableSettings, normalizeCpuCores, convertGBToBytes, convertBytesToGB, formatBytes } from './utils.js';
+import { CONSTANTS, calculateKeyBufferSize, calculateQueryCacheSize, validateMemoryInputs, determineFlushMethod, getStorageOptimizations, calculateBufferPoolInstances, calculateIOThreads, calculatePurgeThreads, calculateRedoLogSize, calculateTmpTableSize, calculateTableSettings, normalizeCpuCores, convertGBToBytes, convertBytesToGB, formatBytes } from './utils.js';
 
 /**
  * Recommendation message constants for better maintainability
@@ -240,7 +240,10 @@ export class MySQLCalculator {
 
     const sessionProfile = templateSettings?.session_profile || 'standard';
     const sessionBuffers = CONSTANTS.SESSION_BUFFERS[sessionProfile] || CONSTANTS.SESSION_BUFFERS.standard;
-    const bufferPoolSize = Math.floor(availableMemoryBytes * bufferPoolPercentage);
+    const keyBufferSize = calculateKeyBufferSize(availableMemoryBytes, inputs.myisamTables);
+    const queryCacheSize = calculateQueryCacheSize(inputs, availableMemory);
+    // MyISAM index cache and query cache come out of the buffer pool's share
+    const bufferPoolSize = Math.floor(availableMemoryBytes * bufferPoolPercentage) - (keyBufferSize - CONSTANTS.KEY_BUFFER_SIZE) - queryCacheSize;
 
     const calculations = {
       // Core InnoDB settings with improved buffer pool calculation
@@ -257,11 +260,11 @@ export class MySQLCalculator {
       // Connection settings adjusted for dedicated vs shared, with realistic caps
       max_connections: maxConnections,
 
-      // MyISAM only: InnoDB does not use the key buffer, so it stays small
-      key_buffer_size: CONSTANTS.KEY_BUFFER_SIZE,
+      // MyISAM index cache: small unless the server has MyISAM tables
+      key_buffer_size: keyBufferSize,
 
-      // Query cache stays off: it serializes on a global mutex (MariaDB only; removed from MySQL 8.0)
-      query_cache_size: 0,
+      // Query cache: off unless opted in on MariaDB (removed from MySQL 8.0)
+      query_cache_size: queryCacheSize,
 
       // In-memory temporary tables; each one can grow to this size
       tmp_table_size: calculateTmpTableSize(availableMemoryBytes, sessionProfile),
@@ -293,7 +296,7 @@ export class MySQLCalculator {
     if (templateSettings.innodb_buffer_pool_percentage) {
       calculations.innodb_buffer_pool_size = Math.floor(
         availableMemoryBytes * templateSettings.innodb_buffer_pool_percentage
-      );
+      ) - (calculations.key_buffer_size - CONSTANTS.KEY_BUFFER_SIZE) - calculations.query_cache_size;
       calculations.innodb_log_file_size = calculateRedoLogSize(cpuCores, calculations.innodb_buffer_pool_size);
     }
 
@@ -490,6 +493,10 @@ export class MySQLCalculator {
       calculations.key_buffer_size + calculations.max_connections * perConnection;
     if (worstCase > convertGBToBytes(availableMemory)) {
       recommendations.push(`WARNING: If all ${calculations.max_connections} connections allocate their session buffers at once, MySQL could use about ${formatBytes(worstCase)}, more than the ${availableMemory}GB available to it. Lower max_connections or pool connections in the application.`);
+    }
+
+    if (calculations.query_cache_size > 0 && normalizeCpuCores(inputs.cpuCores) > CONSTANTS.QUERY_CACHE.maxCores) {
+      recommendations.push(`WARNING: The query cache is on with ${normalizeCpuCores(inputs.cpuCores)} CPU cores. Every query takes its global lock, so on more than ${CONSTANTS.QUERY_CACHE.maxCores} cores it usually slows the server down. Check Qcache_hits against Com_select and turn it off if hits are low.`);
     }
 
     // Warning about buffer pool instances ratio
